@@ -43,7 +43,9 @@ fn main() -> Result<(), JsError> {
 }
 ```
 
-The report includes syntax counts, a fingerprint of the counts and flags, and warnings about features such as dynamic imports, `debugger`, and `with`. CSP detection checks recognized calls and constructors in the parsed syntax tree. Parse and semantic errors carry structured diagnostics with messages, severity and byte-range labels.
+The report includes syntax counts, a fingerprint of the counts and flags, and warnings about features such as dynamic imports, `debugger`, and `with`. Parse and semantic errors carry structured diagnostics with messages, severity and byte-range labels.
+
+Strict CSP analysis follows local aliases of `eval` and `Function`, recognizes constructor chains and reflective calls, and reports string-valued timer callbacks. It tracks each lexical binding separately. If a binding has several possible values, a call is flagged when any tracked value could compile code from a string. The analysis covers statically recognizable patterns. Use a browser CSP header to enforce the policy at runtime.
 
 ## Transformations
 
