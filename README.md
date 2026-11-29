@@ -29,14 +29,14 @@ fn main() -> Result<(), JsError> {
 
 ## Check CSP findings
 
-Strict mode returns `JsError::CspViolation` for recognized uses of direct or indirect `eval`, string-compiling function constructors, and string timer callbacks. To inspect findings before deciding what to do with the source, select compatible mode and request an analysis report.
+Strict mode returns `JsError::CspViolation` when generating code that contains recognized uses of direct or indirect `eval`, string-compiling function constructors, or string timer callbacks. Use `.analyze().report()` to inspect the findings under the default strict policy.
 
 ```rust
 use rs_js::{JsError, minify};
 
 fn main() -> Result<(), JsError> {
     let source = "setTimeout('refresh()', 1000);";
-    let report = minify("timer.js", source).compatible_csp().analyze().report()?;
+    let report = minify("timer.js", source).analyze().report()?;
     assert!(report.has_strict_csp_violations());
     assert!(report.string_timer_callbacks > 0);
     Ok(())
@@ -50,9 +50,9 @@ Strict CSP analysis follows local aliases of `eval` and `Function`, recognizes c
 ## Transformations
 
 - `.obfuscate()` enables identifier mangling. Dynamic-scope patterns can change name resolution at runtime, so the pipeline skips mangling for these inputs and records the finding. `.allow_risky_mangle()` overrides that decision.
-- `.embeddable()` removes type-only import/export declarations and rewrites supported exports into declarations that the embedding host can use by name. The normalized code must parse as a classic JavaScript script. Value imports, value re-exports, anonymous default exports, `import.meta` and top-level `await` are among the forms that return `JsError::UnsupportedEmbeddableModuleSyntax`. Call `normalize_embeddable` for just the normalization step.
+- `.embeddable()` removes type-only import/export declarations and rewrites supported exports into declarations that the embedding host can use by name. A local export such as `export { inner as boot }` exposes a live, read-only property named `boot` on the global object of the classic script. The normalized code must parse as a classic JavaScript script. Value imports, value re-exports, anonymous default exports, `import.meta` and top-level `await` are among the forms that return `JsError::UnsupportedEmbeddableModuleSyntax`. Call `normalize_embeddable` for just the normalization step.
 - `process_source` accepts a path and `ObfuscatorOptions` for callers that supply configuration directly. Convenience functions are available in `rs_js::compat`.
-- The optional build-script helper `rs_js::lazy_bundle::LazyBundleBuilder` invokes Bun to bundle and transpile assets and can post-process the result with the Rust minifier. Only callers of this helper need a `bun` executable on their path.
+- The optional build-script helper `rs_js::lazy_bundle::LazyBundleBuilder` invokes Bun to bundle and transpile assets and can post-process the result with the Rust minifier. It writes Bun’s input metadata beside the output and tracks transitive inputs for both Cargo and its own cache. Only callers of this helper need a `bun` executable with `build --metafile` support on their path.
 
 ## Examples and tests
 

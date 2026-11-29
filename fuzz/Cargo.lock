@@ -858,6 +858,7 @@ version = "0.1.2"
 dependencies = [
  "oxc",
  "oxc_traverse",
+ "serde_json",
  "thiserror",
 ]
 

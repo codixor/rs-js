@@ -86,6 +86,15 @@ fn type_only_imports_and_exports_can_leave_plain_script_code() {
 }
 
 #[test]
+fn export_lists_expose_local_values_and_erase_type_aliases() {
+    let source = "import type { Shape } from './types'; function inner() {return 42} export { type Shape as PublicShape, inner as boot };";
+    let code = normalize_embeddable("widget.ts", source).unwrap();
+    assert!(code.contains("boot"));
+    assert!(code.contains("inner"));
+    assert!(!code.contains("PublicShape"));
+}
+
+#[test]
 fn normalize_embeddable_rejects_unsupported_reexports() {
     let err = normalize_embeddable("runtime.mjs", "export { boot } from './other.js';")
         .expect_err("re-export should be rejected");
