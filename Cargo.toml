@@ -24,6 +24,7 @@ path = "src/lib.rs"
 [dependencies]
 oxc = { version = "=0.128.0", features = ["codegen", "semantic", "mangler", "minifier"] }
 oxc_traverse = "=0.128.0"
+serde_json = "1.0"
 thiserror = "2.0.18"
 
 [dev-dependencies]

@@ -6,8 +6,6 @@ use support::assert_golden;
 
 #[test]
 fn host_can_call_embedded_bindings_after_minification_and_mangling() {
-    use std::{io::ErrorKind, process::Command};
-
     let source = "export default function boot(input) { return input + 1; }
                   export class Reader { read() { return 2; } }
                   export const offset = 39;";
@@ -19,27 +17,56 @@ fn host_can_call_embedded_bindings_after_minification_and_mangling() {
         for binding in ["boot", "Reader", "offset"] {
             assert!(code.contains(binding), "{binding} missing from {code}");
         }
-        let result = Command::new("node")
-            .arg("-e")
-            .arg(
-                r"
+        check_host(&code, "boot(new Reader().read() + offset) === 42");
+    }
+}
+
+fn check_host(code: &str, assertion: &str) {
+    use std::{io::ErrorKind, process::Command};
+    let result = Command::new("node")
+        .arg("-e")
+        .arg(
+            r"
             const vm = require('node:vm');
             const host = vm.createContext({});
             vm.runInContext(process.argv[1], host);
-            if (vm.runInContext('boot(new Reader().read() + offset)', host) !== 42) process.exit(1);
+            if (!vm.runInContext(process.argv[2], host)) process.exit(1);
         ",
-            )
-            .arg(&code)
-            .output();
-        match result {
-            Ok(result) => assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            ),
-            Err(err) if err.kind() == ErrorKind::NotFound => (),
-            Err(err) => panic!("could not run Node: {err}"),
-        }
+        )
+        .arg(code)
+        .arg(assertion)
+        .output();
+    match result {
+        Ok(result) => assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        ),
+        Err(err) if err.kind() == ErrorKind::NotFound => (),
+        Err(err) => panic!("could not run Node: {err}"),
+    }
+}
+
+#[test]
+fn local_export_aliases_are_live_host_bindings() {
+    let source = r#"export { inner as boot, value as current, value as "current-value", value };
+                    const boot = 40;
+                    let value = 1;
+                    function inner() { return boot + ++value; }"#;
+    for code in [
+        rs_js::normalize_embeddable("widget.mjs", source).unwrap(),
+        minify("widget.mjs", source).embeddable().code().unwrap(),
+        minify("widget.mjs", source)
+            .embeddable()
+            .obfuscate()
+            .code()
+            .unwrap(),
+    ] {
+        assert!(code.contains("current-value"), "{code}");
+        check_host(
+            &code,
+            "current === 1 && boot() === 42 && current === 2 && this['current-value'] === value",
+        );
     }
 }
 

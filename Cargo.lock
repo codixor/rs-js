@@ -984,6 +984,7 @@ dependencies = [
  "criterion",
  "oxc",
  "oxc_traverse",
+ "serde_json",
  "thiserror",
 ]
 

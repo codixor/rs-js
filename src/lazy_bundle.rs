@@ -17,13 +17,13 @@ struct Binding {
 }
 
 impl Binding {
-    fn hash_path(&self) -> PathBuf {
+    fn sidecar(&self, suffix: &str) -> PathBuf {
         let file_name = self
             .output_path
             .file_name()
             .map_or_else(|| OsString::from("bundle.js"), OsString::from);
         let mut hash_name = file_name;
-        hash_name.push(".lazy-bundle.hash");
+        hash_name.push(suffix);
         self.output_path.with_file_name(hash_name)
     }
 }
@@ -190,9 +190,7 @@ impl LazyBundleBuilder {
         let watched_files = self.collect_watched_files()?;
         let watched_hash = hash_files(&watched_files)?;
 
-        for path in &watched_files {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
+        watch_inputs(&watched_files);
 
         for binding in &self.bindings {
             validate_input_path(&binding.input_path)?;
@@ -204,21 +202,30 @@ impl LazyBundleBuilder {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(binding.hash_path())?;
+                .open(binding.sidecar(".lazy-bundle.hash"))?;
             stamp.lock()?;
-            let mut hasher = DefaultHasher::new();
-            (
-                env!("CARGO_PKG_VERSION"),
-                watched_hash,
-                &binding.input_path,
-                self.minify_level,
-                self.csp_mode,
-            )
-                .hash(&mut hasher);
-            let expected = format!("v2:{:016x}", hasher.finish());
+            let metafile = binding.sidecar(".lazy-bundle.meta.json");
+            let cache_key = |inputs: &[PathBuf]| -> Result<String, LazyBundleError> {
+                let mut hasher = DefaultHasher::new();
+                (
+                    env!("CARGO_PKG_VERSION"),
+                    watched_hash,
+                    &binding.input_path,
+                    self.minify_level,
+                    self.csp_mode,
+                    hash_files(inputs)?,
+                )
+                    .hash(&mut hasher);
+                Ok(format!("v3:{:016x}", hasher.finish()))
+            };
             let mut stored = String::new();
             stamp.read_to_string(&mut stored)?;
-            if stored == expected && binding.output_path.is_file() {
+            if stored.starts_with("v3:")
+                && binding.output_path.is_file()
+                && let Ok(inputs) = bundle_inputs(&metafile)
+                && stored == cache_key(&inputs)?
+            {
+                watch_inputs(&inputs);
                 continue;
             }
 
@@ -226,14 +233,26 @@ impl LazyBundleBuilder {
             // leave the stamp invalid even if the caller restores the old settings.
             stamp.set_len(0)?;
             stamp.rewind()?;
-            bundle_with_bun(&binding.input_path, &binding.output_path)?;
+            let build_started = std::time::SystemTime::now();
+            bundle_with_bun(&binding.input_path, &binding.output_path, &metafile)?;
+            let inputs = bundle_inputs(&metafile)?;
+            watch_inputs(&inputs);
 
             let bundled = fs::read_to_string(&binding.output_path)?;
             let output =
                 self.minify_level
                     .post_process(&binding.output_path, &bundled, self.csp_mode)?;
             fs::write(&binding.output_path, output)?;
-            stamp.write_all(expected.as_bytes())?;
+            let key = cache_key(&inputs)?;
+            // Bun may have read an earlier version of a file edited during this build.
+            // Leave the stamp empty in that case so the next invocation rebuilds.
+            if inputs.iter().all(|path| {
+                fs::metadata(path)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|mtime| mtime < build_started)
+            }) {
+                stamp.write_all(key.as_bytes())?;
+            }
         }
 
         Ok(())
@@ -298,12 +317,53 @@ fn hash_files(files: &[PathBuf]) -> Result<u64, LazyBundleError> {
     Ok(hash.finish())
 }
 
-fn bundle_with_bun(input_path: &Path, output_path: &Path) -> Result<(), LazyBundleError> {
+fn watch_inputs(inputs: &[PathBuf]) {
+    for path in inputs {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+}
+
+fn bundle_inputs(metafile: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let meta: serde_json::Value = serde_json::from_slice(&fs::read(metafile)?)?;
+    let inputs = meta["inputs"].as_object().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Bun metafile has no inputs object",
+        )
+    })?;
+    let mut paths = Vec::with_capacity(inputs.len());
+    for input in inputs.keys() {
+        // A data URL is embedded in its importer and has no file for Cargo to watch.
+        if input.starts_with("dataurl:data:") {
+            continue;
+        }
+        let mut path = Path::new(input);
+        // Bun represents a path on another Windows drive as e.g. "../../D:/src/a.ts".
+        if cfg!(windows) {
+            let tail = Path::new(input.trim_start_matches("../"));
+            if tail.is_absolute() {
+                path = tail;
+            }
+        }
+        paths.push(std::path::absolute(path)?);
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn bundle_with_bun(
+    input_path: &Path,
+    output_path: &Path,
+    metafile: &Path,
+) -> Result<(), LazyBundleError> {
+    let mut metafile_arg = OsString::from("--metafile=");
+    metafile_arg.push(metafile);
     let status = Command::new("bun")
         .arg("build")
         .arg(input_path)
         .arg("--outfile")
         .arg(output_path)
+        .arg(metafile_arg)
         .status()
         .map_err(|source| LazyBundleError::BunUnavailable {
             input: input_path.to_path_buf(),

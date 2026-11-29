@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::HashSet, fmt::Write as _, path::Path};
 
 use oxc::{
     allocator::Allocator,
@@ -168,12 +168,16 @@ impl<'a> MinifyBuilder<'a> {
         )
     }
 
-    /// Runs the configured JS pipeline and returns only the analysis report.
+    /// Returns the analysis report. In analyze mode CSP violations are reported
+    /// as findings, including when strict mode is selected.
     ///
     /// # Errors
     ///
     /// Returns an error if the configured pipeline fails.
-    pub fn report(self) -> Result<AnalysisReport, UiJsError> {
+    pub fn report(mut self) -> Result<AnalysisReport, UiJsError> {
+        if self.options.mode == Mode::Analyze && self.options.csp_mode == CspMode::Strict {
+            self.options.csp_mode = CspMode::Compatible;
+        }
         Ok(self.run()?.report)
     }
 
@@ -434,6 +438,7 @@ fn rewrite_embeddable_source(
     )?;
     let mut edits = Vec::new();
     let mut reasons = Vec::new();
+    let mut aliases = Vec::new();
 
     for statement in &program.body {
         match statement {
@@ -441,7 +446,7 @@ fn rewrite_embeddable_source(
                 classify_import(decl, &mut edits, &mut reasons);
             }
             Statement::ExportNamedDeclaration(decl) => {
-                classify_named_export(source_text, decl, &mut edits, &mut reasons);
+                classify_named_export(source_text, decl, &mut edits, &mut reasons, &mut aliases);
             }
             Statement::ExportDefaultDeclaration(decl) => {
                 classify_default_export(source_text, decl, &mut edits, &mut reasons);
@@ -477,11 +482,67 @@ fn rewrite_embeddable_source(
         });
     }
 
-    build_semantic(source_path, &program)?;
-    Ok((
-        apply_text_edits(source_text, edits.as_mut_slice())?,
-        program.source_type,
-    ))
+    let semantic = build_semantic(source_path, &program)?;
+    let mut script = apply_text_edits(source_text, &mut edits)?;
+    // A getter preserves the live binding even for forward exports and later assignments.
+    aliases.retain(|&(local, _)| {
+        semantic
+            .scoping()
+            .get_root_binding(local.into())
+            .is_some_and(|id| semantic.scoping().symbol_flags(id).is_value())
+    });
+    for &(local, public) in &aliases {
+        let key = serde_json::Value::from(public)
+            .to_string()
+            .replace('<', "\\u003c");
+        // Use the object intrinsic even if the snippet declares its own Object or globalThis.
+        writeln!(script, "\n;({{}}).constructor.defineProperty(this,{key},{{enumerable:true,configurable:true,get:()=>{local}}});")
+            .expect("writing to a String is infallible");
+    }
+    if aliases
+        .iter()
+        .any(|&(_, public)| semantic.scoping().get_root_binding(public.into()).is_some())
+    {
+        // A same-named script binding would hide the exported global. Rename only
+        // conflicting locals and their resolved references, including shorthand properties.
+        let (parsed, mut scope) = parse_embeddable_script(
+            &allocator,
+            source_path,
+            &script,
+            program.source_type,
+            parse_regular_expression,
+        )?;
+        rename_shadowing_locals(&mut scope, &aliases);
+        script = Codegen::new().with_scoping(Some(scope)).build(&parsed).code;
+    }
+    Ok((script, program.source_type))
+}
+
+fn rename_shadowing_locals(scope: &mut Scoping, aliases: &[(&str, &str)]) {
+    let mut used: HashSet<String> = scope
+        .symbol_names()
+        .map(str::to_owned)
+        .chain(
+            scope
+                .root_unresolved_references()
+                .keys()
+                .map(|name| name.as_str().to_owned()),
+        )
+        .chain(aliases.iter().map(|&(_, public)| public.to_owned()))
+        .collect();
+    let mut serial = 0;
+    for &(_, public) in aliases {
+        if let Some(id) = scope.get_root_binding(public.into()) {
+            loop {
+                serial += 1;
+                let fresh = format!("__rsJsLocal{serial}");
+                if used.insert(fresh.clone()) {
+                    scope.set_symbol_name(id, fresh.as_str().into());
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn parse_embeddable_script<'a>(
@@ -553,11 +614,12 @@ fn classify_import(
     ));
 }
 
-fn classify_named_export(
+fn classify_named_export<'a>(
     source_text: &str,
-    decl: &ExportNamedDeclaration<'_>,
+    decl: &ExportNamedDeclaration<'a>,
     edits: &mut Vec<TextEdit>,
     reasons: &mut Vec<String>,
+    aliases: &mut Vec<(&'a str, &'a str)>,
 ) {
     if decl.export_kind == ImportOrExportKind::Type {
         edits.push(TextEdit {
@@ -588,6 +650,13 @@ fn classify_named_export(
         return;
     }
 
+    for specifier in &decl.specifiers {
+        let local = specifier.local.name().as_str();
+        let public = specifier.exported.name().as_str();
+        if specifier.export_kind != ImportOrExportKind::Type && local != public {
+            aliases.push((local, public));
+        }
+    }
     edits.push(TextEdit {
         start: decl.span.start as usize,
         end: decl.span.end as usize,

@@ -1,6 +1,18 @@
 use rs_js::{SourceFlavor, compat, minify};
 
 #[test]
+fn analysis_reports_policy_findings_while_strict_output_rejects_them() {
+    let builder = minify("policy.js", "eval();");
+    let report = builder.clone().analyze().report().unwrap();
+    assert_eq!(report.direct_eval_calls, 1);
+    assert!(report.has_strict_csp_violations());
+    for output in [builder.clone().analyze().code(), builder.code()] {
+        assert!(matches!(output, Err(rs_js::JsError::CspViolation { .. })));
+    }
+    assert!(minify("invalid.js", "const =").analyze().report().is_err());
+}
+
+#[test]
 fn analyze_javascript_exposes_report_for_simple_input() {
     let report = minify("input.js", "const answer = () => 40 + 2;")
         .javascript()
