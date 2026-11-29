@@ -1,3 +1,5 @@
+mod csp;
+
 use std::{
     collections::BTreeSet,
     hash::{Hash, Hasher},
@@ -5,10 +7,11 @@ use std::{
 };
 
 use oxc::ast::ast::{
-    Argument, ArrowFunctionExpression, BindingIdentifier, CallExpression, Class, DebuggerStatement,
-    ExportAllDeclaration, ExportDefaultDeclaration, ExportNamedDeclaration, Expression, Function,
-    IdentifierReference, ImportDeclaration, ImportExpression, JSXElement, JSXFragment,
-    NewExpression, NumericLiteral, PrivateIdentifier, StringLiteral, WithStatement,
+    ArrowFunctionExpression, AssignmentExpression, BindingIdentifier, CallExpression, Class,
+    DebuggerStatement, ExportAllDeclaration, ExportDefaultDeclaration, ExportNamedDeclaration,
+    Expression, Function, IdentifierReference, ImportDeclaration, ImportExpression, JSXElement,
+    JSXFragment, NewExpression, NumericLiteral, PrivateIdentifier, StringLiteral,
+    VariableDeclarator, WithStatement,
 };
 use oxc::semantic::{IsGlobalReference, Scoping};
 use oxc_traverse::{Traverse, TraverseCtx};
@@ -123,6 +126,7 @@ impl AnalysisReport {
 
 #[derive(Debug, Default)]
 pub struct Analyzer {
+    csp_calls: csp::CspCalls,
     bindings: u64,
     identifier_references: u64,
     functions: u64,
@@ -134,9 +138,6 @@ pub struct Analyzer {
     exports: u64,
     dynamic_imports: u64,
     direct_eval_calls: u64,
-    indirect_eval_calls: u64,
-    function_constructor_uses: u64,
-    string_timer_callbacks: u64,
     debugger_statements: u64,
     with_statements: u64,
     jsx_nodes: u64,
@@ -145,7 +146,18 @@ pub struct Analyzer {
 
 impl Analyzer {
     #[must_use]
-    pub fn finish(self, file: &Path, _source_text: &str) -> AnalysisReport {
+    pub fn finish(mut self, file: &Path, _source_text: &str) -> AnalysisReport {
+        let (indirect_eval_calls, function_constructor_uses, string_timer_callbacks) =
+            self.csp_calls.counts();
+        if string_timer_callbacks > 0 {
+            self.risk_flags.insert(RiskFlag::StringTimerCallback);
+        }
+        if indirect_eval_calls > 0 {
+            self.risk_flags.insert(RiskFlag::IndirectEval);
+        }
+        if function_constructor_uses > 0 {
+            self.risk_flags.insert(RiskFlag::FunctionConstructor);
+        }
         let fingerprint = {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             self.bindings.hash(&mut hasher);
@@ -159,9 +171,9 @@ impl Analyzer {
             self.exports.hash(&mut hasher);
             self.dynamic_imports.hash(&mut hasher);
             self.direct_eval_calls.hash(&mut hasher);
-            self.indirect_eval_calls.hash(&mut hasher);
-            self.function_constructor_uses.hash(&mut hasher);
-            self.string_timer_callbacks.hash(&mut hasher);
+            indirect_eval_calls.hash(&mut hasher);
+            function_constructor_uses.hash(&mut hasher);
+            string_timer_callbacks.hash(&mut hasher);
             self.debugger_statements.hash(&mut hasher);
             self.with_statements.hash(&mut hasher);
             self.jsx_nodes.hash(&mut hasher);
@@ -183,19 +195,14 @@ impl Analyzer {
             exports: self.exports,
             dynamic_imports: self.dynamic_imports,
             direct_eval_calls: self.direct_eval_calls,
-            indirect_eval_calls: self.indirect_eval_calls,
-            function_constructor_uses: self.function_constructor_uses,
-            string_timer_callbacks: self.string_timer_callbacks,
+            indirect_eval_calls,
+            function_constructor_uses,
+            string_timer_callbacks,
             debugger_statements: self.debugger_statements,
             with_statements: self.with_statements,
             jsx_nodes: self.jsx_nodes,
             risk_flags: self.risk_flags.into_iter().collect(),
         }
-    }
-
-    fn record_constructor(&mut self) {
-        self.function_constructor_uses += 1;
-        self.risk_flags.insert(RiskFlag::FunctionConstructor);
     }
 }
 
@@ -224,6 +231,22 @@ fn is_function_constructor(name: &str) -> bool {
 }
 
 impl<'a> Traverse<'a, ()> for Analyzer {
+    fn enter_variable_declarator(
+        &mut self,
+        node: &mut VariableDeclarator<'a>,
+        ctx: &mut TraverseCtx<'a, ()>,
+    ) {
+        self.csp_calls.declaration(node, ctx.scoping());
+    }
+
+    fn enter_assignment_expression(
+        &mut self,
+        node: &mut AssignmentExpression<'a>,
+        ctx: &mut TraverseCtx<'a, ()>,
+    ) {
+        self.csp_calls.assignment(node, ctx.scoping());
+    }
+
     fn enter_binding_identifier(
         &mut self,
         _node: &mut BindingIdentifier<'a>,
@@ -340,46 +363,14 @@ impl<'a> Traverse<'a, ()> for Analyzer {
         ctx: &mut TraverseCtx<'a, ()>,
     ) {
         let callee = node.callee.get_inner_expression();
-        let target = if let Expression::SequenceExpression(sequence) = callee {
-            sequence
-                .expressions
-                .last()
-                .expect("a sequence has operands")
+        if !node.optional
+            && callee.is_identifier_reference()
+            && global_name(callee, ctx.scoping()) == Some("eval")
+        {
+            self.direct_eval_calls += 1;
+            self.risk_flags.insert(RiskFlag::DirectEval);
         } else {
-            callee
-        };
-        let scoping = ctx.scoping();
-        match global_name(target, scoping) {
-            Some("eval") if callee.is_identifier_reference() && !node.optional => {
-                self.direct_eval_calls += 1;
-                self.risk_flags.insert(RiskFlag::DirectEval);
-            }
-            Some("eval") => {
-                self.indirect_eval_calls += 1;
-                self.risk_flags.insert(RiskFlag::IndirectEval);
-            }
-            Some(name) if is_function_constructor(name) => self.record_constructor(),
-            Some("setTimeout" | "setInterval" | "setImmediate")
-                if matches!(
-                    node.arguments
-                        .first()
-                        .and_then(Argument::as_expression)
-                        .map(Expression::get_inner_expression),
-                    Some(Expression::StringLiteral(_) | Expression::TemplateLiteral(_))
-                ) =>
-            {
-                self.string_timer_callbacks += 1;
-                self.risk_flags.insert(RiskFlag::StringTimerCallback);
-            }
-            _ => {
-                if let Some(member) = target.get_member_expr()
-                    && matches!(member.static_property_name(), Some("call" | "apply"))
-                    && global_name(member.object(), scoping) == Some("eval")
-                {
-                    self.indirect_eval_calls += 1;
-                    self.risk_flags.insert(RiskFlag::IndirectEval);
-                }
-            }
+            self.csp_calls.call(node, ctx.scoping());
         }
     }
 
@@ -388,9 +379,7 @@ impl<'a> Traverse<'a, ()> for Analyzer {
         node: &mut NewExpression<'a>,
         ctx: &mut TraverseCtx<'a, ()>,
     ) {
-        if global_name(&node.callee, ctx.scoping()).is_some_and(is_function_constructor) {
-            self.record_constructor();
-        }
+        self.csp_calls.construct(&node.callee, ctx.scoping());
     }
 
     fn enter_debugger_statement(
