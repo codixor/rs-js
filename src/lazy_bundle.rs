@@ -152,7 +152,7 @@ impl LazyBundleBuilder {
     ///
     /// Existing tsconfig.json and jsconfig.json files above bundle sources are
     /// tracked automatically, including JSONC extends chains and conventional
-    /// node_modules bases. Register custom resolution inputs explicitly.
+    /// `node_modules` bases. Register custom resolution inputs explicitly.
     /// When adding a new config, rerun the build script once to discover it.
     #[must_use]
     pub fn with_watching(mut self, path: impl AsRef<Path>) -> Self {
