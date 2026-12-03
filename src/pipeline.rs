@@ -576,14 +576,7 @@ fn rewrite_embeddable_source(
             .get_root_binding(local.into())
             .is_some_and(|id| semantic.scoping().symbol_flags(id).is_value())
     });
-    for &(local, public) in &aliases {
-        let key = serde_json::Value::from(public)
-            .to_string()
-            .replace('<', "\\u003c");
-        // Use the object intrinsic even if the snippet declares its own Object or globalThis.
-        writeln!(script, "\n;({{}}).constructor.defineProperty(this,{key},{{enumerable:true,configurable:true,get:()=>{local}}});")
-            .expect("writing to a String is infallible");
-    }
+    append_aliases(&mut script, &aliases);
     if aliases
         .iter()
         .any(|&(_, public)| semantic.scoping().get_root_binding(public.into()).is_some())
@@ -601,6 +594,17 @@ fn rewrite_embeddable_source(
         script = Codegen::new().with_scoping(Some(scope)).build(&parsed).code;
     }
     Ok((script, program.source_type))
+}
+
+fn append_aliases(script: &mut String, aliases: &[(&str, &str)]) {
+    for &(local, public) in aliases {
+        let key = serde_json::Value::from(public)
+            .to_string()
+            .replace('<', "\\u003c");
+        // Use the object intrinsic even if the snippet declares its own Object or globalThis.
+        writeln!(script, "\n;({{}}).constructor.defineProperty(this,{key},{{enumerable:true,configurable:true,get:()=>{local}}});")
+            .expect("writing to a String is infallible");
+    }
 }
 
 fn rename_shadowing_locals(scope: &mut Scoping, aliases: &[(&str, &str)]) {
