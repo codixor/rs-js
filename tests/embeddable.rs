@@ -133,3 +133,46 @@ fn obfuscate_source_skips_mangling_for_indirect_eval_patterns() {
     assert!(!output.mangling_applied);
     assert!(output.report.indirect_eval_calls >= 1);
 }
+
+#[test]
+fn module_receivers_survive_embedding() {
+    let source = "export function receiver(){return (()=>this)()} export class Boxed { value=this; static { this.ready=true } }";
+    for code in [
+        rs_js::normalize_embeddable("widget.mjs", source).unwrap(),
+        minify("widget.mjs", source).embeddable().code().unwrap(),
+    ] {
+        check_host(
+            &code,
+            "receiver() === undefined && receiver.call(7) === 7 && Boxed.ready && new Boxed().value instanceof Boxed",
+        );
+    }
+    for source in [
+        "export const x = this",
+        "export const f = () => this",
+        "export class C { [this.key] = 1 }",
+    ] {
+        assert!(rs_js::normalize_embeddable("widget.mjs", source).is_err());
+    }
+    let classic =
+        rs_js::normalize_embeddable("widget.cjs", "function receiver(){return this}").unwrap();
+    check_host(&classic, "receiver() === this");
+    let hashbang = rs_js::normalize_embeddable(
+        "widget.mjs",
+        "#!/usr/bin/env node\nexport function f(){return this}",
+    )
+    .unwrap();
+    assert!(hashbang.starts_with("#!"));
+    check_host(&hashbang, "f() === undefined");
+}
+
+#[test]
+fn only_type_wildcard_reexports_are_erased() {
+    let script = rs_js::normalize_embeddable(
+        "widget.ts",
+        "export type * from './types'; export const n = 7;",
+    )
+    .unwrap();
+    assert!(!script.contains("./types"));
+    check_host(&script, "n === 7");
+    assert!(rs_js::normalize_embeddable("widget.ts", "export * from './values';").is_err());
+}

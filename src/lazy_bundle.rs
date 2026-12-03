@@ -149,6 +149,11 @@ impl LazyBundleBuilder {
     }
 
     /// Adds an extra path or directory to watch for hash invalidation.
+    ///
+    /// Existing tsconfig.json and jsconfig.json files above bundle sources are
+    /// tracked automatically, including relative extends in strict JSON.
+    /// Register package-based, custom or JSONC base configs explicitly. When
+    /// adding a new config, rerun the build script once to discover it.
     #[must_use]
     pub fn with_watching(mut self, path: impl AsRef<Path>) -> Self {
         self.watching.push(path.as_ref().to_path_buf());
@@ -347,8 +352,51 @@ fn bundle_inputs(metafile: &Path) -> std::io::Result<Vec<PathBuf>> {
         }
         paths.push(std::path::absolute(path)?);
     }
+    let mut configs = std::collections::BTreeSet::new();
+    for source in &paths {
+        for dir in source.ancestors().skip(1) {
+            for name in ["tsconfig.json", "jsconfig.json"] {
+                collect_config(&dir.join(name), &mut configs)?;
+            }
+        }
+    }
+    paths.extend(configs);
     paths.sort();
+    paths.dedup();
     Ok(paths)
+}
+
+fn collect_config(
+    path: &Path,
+    seen: &mut std::collections::BTreeSet<PathBuf>,
+) -> std::io::Result<()> {
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let path = path.canonicalize()?;
+    if !seen.insert(path.clone()) {
+        return Ok(());
+    }
+    // Hash the file even when Bun accepts syntax outside strict JSON.
+    let Ok(config) = serde_json::from_slice::<serde_json::Value>(&fs::read(&path)?) else {
+        return Ok(());
+    };
+    let extends = &config["extends"];
+    let bases = extends
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(extends), Vec::as_slice);
+    for base in bases.iter().filter_map(serde_json::Value::as_str) {
+        if base.starts_with('.') || Path::new(base).is_absolute() {
+            let mut base = path.with_file_name(base);
+            if base.is_dir() {
+                base.push("tsconfig.json");
+            } else if !base.try_exists()? {
+                base = PathBuf::from(format!("{}.json", base.display()));
+            }
+            collect_config(&base, seen)?;
+        }
+    }
+    Ok(())
 }
 
 fn bundle_with_bun(

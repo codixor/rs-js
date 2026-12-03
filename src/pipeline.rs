@@ -6,6 +6,7 @@ use oxc::{
         ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportFromDeclaration,
         ExportNamedDeclaration, ImportDeclaration, ImportOrExportKind, Program, Statement,
     },
+    ast_visit::Visit,
     codegen::{Codegen, CodegenOptions},
     mangler::{MangleOptions, Mangler},
     minifier::{CompressOptions, Compressor},
@@ -421,6 +422,64 @@ pub fn minify_embeddable_javascript(
         .run()
 }
 
+// Arrows inherit the receiver. Ordinary functions, class field initializers
+// and static blocks establish their own. Computed field names run outside it.
+#[derive(Default)]
+struct ModuleReceiver(bool);
+
+impl<'a> Visit<'a> for ModuleReceiver {
+    fn visit_this_expression(&mut self, _: &oxc::ast::ast::ThisExpression) {
+        self.0 = true;
+    }
+
+    fn visit_function(&mut self, _: &oxc::ast::ast::Function<'a>, _: oxc::semantic::ScopeFlags) {}
+    fn visit_static_block(&mut self, _: &oxc::ast::ast::StaticBlock<'a>) {}
+
+    fn visit_property_definition(&mut self, field: &oxc::ast::ast::PropertyDefinition<'a>) {
+        self.visit_property_key(&field.key);
+        for decorator in &field.decorators {
+            self.visit_decorator(decorator);
+        }
+    }
+
+    fn visit_accessor_property(&mut self, field: &oxc::ast::ast::AccessorProperty<'a>) {
+        self.visit_property_key(&field.key);
+        for decorator in &field.decorators {
+            self.visit_decorator(decorator);
+        }
+    }
+}
+
+fn preserve_module_receiver(
+    program: &Program<'_>,
+    script: &mut String,
+    source_path: &Path,
+) -> Result<(), UiJsError> {
+    if !program.source_type.is_module() {
+        return Ok(());
+    }
+    let mut receiver = ModuleReceiver::default();
+    receiver.visit_program(program);
+    if receiver.0 {
+        return Err(UiJsError::UnsupportedEmbeddableModuleSyntax {
+            file: source_path.to_path_buf(),
+            reasons: vec!["module-level this cannot be preserved in a classic script".to_owned()],
+        });
+    }
+    if !program
+        .directives
+        .iter()
+        .any(oxc::ast::ast::Directive::is_use_strict)
+    {
+        if let Some(hashbang) = &program.hashbang {
+            script.insert_str(hashbang.span.end as usize, "\n\"use strict\";");
+        } else {
+            script.insert_str(0, "\"use strict\";\n");
+        }
+    }
+    Ok(())
+}
+
 fn rewrite_embeddable_source(
     source_path: &Path,
     source_text: &str,
@@ -467,6 +526,15 @@ fn rewrite_embeddable_source(
             Statement::ExportDefaultDeclaration(decl) => {
                 classify_default_export(source_text, decl, &mut edits, &mut reasons);
             }
+            Statement::ExportAllDeclaration(decl)
+                if decl.export_kind == ImportOrExportKind::Type =>
+            {
+                edits.push(TextEdit {
+                    start: decl.span.start as usize,
+                    end: decl.span.end as usize,
+                    replacement: String::new(),
+                });
+            }
             Statement::ExportAllDeclaration(decl) => {
                 reasons.push(format!(
                     "unsupported re-export syntax at byte range {}..{}",
@@ -500,6 +568,7 @@ fn rewrite_embeddable_source(
 
     let semantic = build_semantic(source_path, &program)?;
     let mut script = apply_text_edits(source_text, &mut edits)?;
+    preserve_module_receiver(&program, &mut script, source_path)?;
     // A getter preserves the live binding even for forward exports and later assignments.
     aliases.retain(|&(local, _)| {
         semantic
