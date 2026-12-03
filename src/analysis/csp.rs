@@ -115,14 +115,18 @@ fn source<'e, 'a>(
         }
         if let Expression::CallExpression(call) = expr
             && let Some(method) = call.callee.get_member_expr()
-            && method.static_property_name() == Some("bind")
+            && method
+                .static_property_name()
+                .is_some_and(|name| name == "bind")
             && matches!(kind, Kind::Callable | Kind::Compiler | Kind::Eval)
         {
             expr = method.object();
             continue;
         }
         if let Some(member) = expr.get_member_expr()
-            && let Some(name) = member.static_property_name()
+            && let Some(name) = member
+                .static_property_name()
+                .and_then(oxc::str::JSStr::as_str)
         {
             // An ordinary object's constructor is callable. Its own constructor,
             // like the constructor of a function expression, can compile strings.
@@ -207,9 +211,10 @@ impl CspCalls {
                     if let BindingPattern::BindingIdentifier(id) = &prop.value
                         && let Some(dest) = id.symbol_id.get()
                         && let Some(name) = prop.key.static_name()
+                        && let Some(name) = name.as_str()
                     {
                         for kind in TRACKED_KINDS {
-                            if builtin(&name, kind) {
+                            if builtin(name, kind) {
                                 self.track(
                                     init,
                                     Kind::GlobalObject,
@@ -261,7 +266,9 @@ impl CspCalls {
             return;
         }
         if let Some(member) = target.get_member_expr() {
-            let method = member.static_property_name();
+            let method = member
+                .static_property_name()
+                .and_then(oxc::str::JSStr::as_str);
             if matches!(method, Some("apply" | "construct"))
                 && global_name(member.object(), scoping) == Some("Reflect")
             {

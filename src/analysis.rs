@@ -8,10 +8,9 @@ use std::{
 
 use oxc::ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, BindingIdentifier, CallExpression, Class,
-    DebuggerStatement, ExportAllDeclaration, ExportDefaultDeclaration, ExportNamedDeclaration,
-    Expression, Function, IdentifierReference, ImportDeclaration, ImportExpression, JSXElement,
-    JSXFragment, NewExpression, NumericLiteral, PrivateIdentifier, StringLiteral,
-    VariableDeclarator, WithStatement,
+    DebuggerStatement, Expression, Function, IdentifierReference, ImportDeclaration,
+    ImportExpression, JSXElement, JSXFragment, NewExpression, NumericLiteral, PrivateIdentifier,
+    Statement, StringLiteral, VariableDeclarator, WithStatement,
 };
 use oxc::semantic::{IsGlobalReference, Scoping};
 use oxc_traverse::{Traverse, TraverseCtx};
@@ -218,7 +217,7 @@ fn global_name<'a>(expr: &Expression<'a>, scoping: &Scoping) -> Option<&'a str> 
             "globalThis" | "window" | "self" | "global"
         )
     {
-        return member.static_property_name();
+        return member.static_property_name()?.as_str();
     }
     None
 }
@@ -320,31 +319,18 @@ impl<'a> Traverse<'a, ()> for Analyzer {
         self.risk_flags.insert(RiskFlag::DynamicImport);
     }
 
-    fn enter_export_named_declaration(
-        &mut self,
-        _node: &mut ExportNamedDeclaration<'a>,
-        _ctx: &mut TraverseCtx<'a, ()>,
-    ) {
-        self.exports += 1;
-        self.risk_flags.insert(RiskFlag::HasExports);
-    }
-
-    fn enter_export_default_declaration(
-        &mut self,
-        _node: &mut ExportDefaultDeclaration<'a>,
-        _ctx: &mut TraverseCtx<'a, ()>,
-    ) {
-        self.exports += 1;
-        self.risk_flags.insert(RiskFlag::HasExports);
-    }
-
-    fn enter_export_all_declaration(
-        &mut self,
-        _node: &mut ExportAllDeclaration<'a>,
-        _ctx: &mut TraverseCtx<'a, ()>,
-    ) {
-        self.exports += 1;
-        self.risk_flags.insert(RiskFlag::HasExports);
+    fn enter_statement(&mut self, node: &mut Statement<'a>, _ctx: &mut TraverseCtx<'a, ()>) {
+        if matches!(
+            node,
+            Statement::ExportDeclaration(_)
+                | Statement::ExportNamedDeclaration(_)
+                | Statement::ExportFromDeclaration(_)
+                | Statement::ExportDefaultDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+        ) {
+            self.exports += 1;
+            self.risk_flags.insert(RiskFlag::HasExports);
+        }
     }
 
     fn enter_jsx_element(&mut self, _node: &mut JSXElement<'a>, _ctx: &mut TraverseCtx<'a, ()>) {

@@ -8,8 +8,11 @@ With Rust 1.100 or newer, add the library to your project.
 
 ```toml
 [dependencies]
-rs-js = "0.1"
+rs-js = "0.2"
 ```
+
+When upgrading to 0.2, use Oxc 0.161.0 in code that handles the `SourceType`
+returned by `SourceFlavor::to_source_type` or `source_type_for_path`.
 
 Pass a source name and its text to `minify`. The extension selects the syntax. The builder defaults to strict CSP checking and emits minified code with identifier mangling disabled.
 

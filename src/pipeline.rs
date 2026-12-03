@@ -3,8 +3,8 @@ use std::{collections::HashSet, fmt::Write as _, path::Path};
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportNamedDeclaration,
-        ImportDeclaration, ImportOrExportKind, Program, Statement,
+        ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportFromDeclaration,
+        ExportNamedDeclaration, ImportDeclaration, ImportOrExportKind, Program, Statement,
     },
     codegen::{Codegen, CodegenOptions},
     mangler::{MangleOptions, Mangler},
@@ -445,8 +445,24 @@ fn rewrite_embeddable_source(
             Statement::ImportDeclaration(decl) => {
                 classify_import(decl, &mut edits, &mut reasons);
             }
+            Statement::ExportDeclaration(decl) => {
+                let span = decl.declaration.span();
+                let replacement = if decl.export_kind() == ImportOrExportKind::Type {
+                    String::new()
+                } else {
+                    slice_span(source_text, span.start as usize, span.end as usize).to_owned()
+                };
+                edits.push(TextEdit {
+                    start: decl.span.start as usize,
+                    end: decl.span.end as usize,
+                    replacement,
+                });
+            }
+            Statement::ExportFromDeclaration(decl) => {
+                classify_reexport(decl, &mut edits, &mut reasons);
+            }
             Statement::ExportNamedDeclaration(decl) => {
-                classify_named_export(source_text, decl, &mut edits, &mut reasons, &mut aliases);
+                classify_named_export(decl, &mut edits, &mut aliases);
             }
             Statement::ExportDefaultDeclaration(decl) => {
                 classify_default_export(source_text, decl, &mut edits, &mut reasons);
@@ -592,6 +608,27 @@ fn parse_embeddable_script<'a>(
     Ok((program, scoping))
 }
 
+fn classify_reexport(
+    decl: &ExportFromDeclaration<'_>,
+    edits: &mut Vec<TextEdit>,
+    reasons: &mut Vec<String>,
+) {
+    if decl.export_kind == ImportOrExportKind::Type {
+        edits.push(TextEdit {
+            start: decl.span.start as usize,
+            end: decl.span.end as usize,
+            replacement: String::new(),
+        });
+    } else {
+        reasons.push(format!(
+            "unsupported re-export from '{}' at byte range {}..{}",
+            decl.source.value.display(),
+            decl.span.start,
+            decl.span.end
+        ));
+    }
+}
+
 fn classify_import(
     decl: &ImportDeclaration<'_>,
     edits: &mut Vec<TextEdit>,
@@ -608,17 +645,15 @@ fn classify_import(
 
     reasons.push(format!(
         "unsupported value import from '{}' at byte range {}..{}",
-        decl.source.value.as_str(),
+        decl.source.value.display(),
         decl.span.start,
         decl.span.end
     ));
 }
 
 fn classify_named_export<'a>(
-    source_text: &str,
     decl: &ExportNamedDeclaration<'a>,
     edits: &mut Vec<TextEdit>,
-    reasons: &mut Vec<String>,
     aliases: &mut Vec<(&'a str, &'a str)>,
 ) {
     if decl.export_kind == ImportOrExportKind::Type {
@@ -626,26 +661,6 @@ fn classify_named_export<'a>(
             start: decl.span.start as usize,
             end: decl.span.end as usize,
             replacement: String::new(),
-        });
-        return;
-    }
-
-    if let Some(source) = &decl.source {
-        reasons.push(format!(
-            "unsupported re-export from '{}' at byte range {}..{}",
-            source.value.as_str(),
-            decl.span.start,
-            decl.span.end
-        ));
-        return;
-    }
-
-    if let Some(declaration) = &decl.declaration {
-        let span = declaration.span();
-        edits.push(TextEdit {
-            start: decl.span.start as usize,
-            end: decl.span.end as usize,
-            replacement: slice_span(source_text, span.start as usize, span.end as usize).to_owned(),
         });
         return;
     }
@@ -777,9 +792,9 @@ fn parse_program<'a>(
         })
         .parse();
 
-    if !parser_return.errors.is_empty() {
+    if parser_return.diagnostics.has_errors() {
         let diagnostics = parser_return
-            .errors
+            .diagnostics
             .into_iter()
             .map(JsDiagnostic::from)
             .collect();
@@ -801,9 +816,9 @@ fn build_semantic<'a>(
         .with_excess_capacity(0.10)
         .build(program);
 
-    if !semantic_return.errors.is_empty() {
+    if semantic_return.diagnostics.has_errors() {
         let diagnostics = semantic_return
-            .errors
+            .diagnostics
             .into_iter()
             .map(JsDiagnostic::from)
             .collect();

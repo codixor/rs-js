@@ -29,6 +29,18 @@ fn analyze_source_accepts_js_and_module_flavors() {
 }
 
 #[test]
+fn counts_declarations_local_exports_and_reexports_once_each() {
+    let report = minify(
+        "exports.mjs",
+        "export const x = 1; export { x as y }; export { z } from './other.js'; export * from './more.js'; export default x;",
+    )
+    .analyze()
+    .report()
+    .expect("all export forms should parse");
+    assert_eq!(report.exports, 5);
+}
+
+#[test]
 fn analyze_source_accepts_jsx_ts_and_tsx() {
     let jsx = minify(
         "component.jsx",

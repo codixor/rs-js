@@ -22,20 +22,7 @@ export default function boot() {
   return 42;
 }
 "#;
-    let js_source_type = SourceType::from_path("runtime.js").expect("static js path should parse");
-
-    c.bench_function("parse_only_js", |b| {
-        b.iter(|| {
-            let allocator = Allocator::default();
-            let parser_return = Parser::new(&allocator, js_source, js_source_type)
-                .with_options(ParseOptions {
-                    parse_regular_expression: true,
-                    ..ParseOptions::default()
-                })
-                .parse();
-            assert!(parser_return.errors.is_empty(), "parse should succeed");
-        });
-    });
+    benchmark_parser(c, js_source);
 
     c.bench_function("analyze_source_js", |b| {
         b.iter(|| {
@@ -112,6 +99,26 @@ export default function boot() {
                     .run()
                     .expect("minify should succeed");
             }
+        });
+    });
+}
+
+fn benchmark_parser(c: &mut Criterion, js_source: &str) {
+    let js_source_type = SourceType::from_path("runtime.js").expect("static js path should parse");
+
+    c.bench_function("parse_only_js", |b| {
+        b.iter(|| {
+            let allocator = Allocator::default();
+            let parser_return = Parser::new(&allocator, js_source, js_source_type)
+                .with_options(ParseOptions {
+                    parse_regular_expression: true,
+                    ..ParseOptions::default()
+                })
+                .parse();
+            assert!(
+                !parser_return.diagnostics.has_errors(),
+                "parse should succeed"
+            );
         });
     });
 }

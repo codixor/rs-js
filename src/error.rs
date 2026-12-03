@@ -82,13 +82,11 @@ impl From<OxcDiagnostic> for JsDiagnostic {
         let help = diagnostic.help.as_ref().map(ToString::to_string);
         let labels = diagnostic
             .labels
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
+            .iter()
             .map(|label| DiagnosticLabel {
                 label: label.label().map(ToString::to_string),
-                offset: label.offset(),
-                length: label.len(),
+                offset: label.offset() as usize,
+                length: label.len() as usize,
             })
             .collect();
 
