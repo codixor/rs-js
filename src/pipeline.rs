@@ -569,13 +569,7 @@ fn rewrite_embeddable_source(
     let semantic = build_semantic(source_path, &program)?;
     let mut script = apply_text_edits(source_text, &mut edits)?;
     preserve_module_receiver(&program, &mut script, source_path)?;
-    // A getter preserves the live binding even for forward exports and later assignments.
-    aliases.retain(|&(local, _)| {
-        semantic
-            .scoping()
-            .get_root_binding(local.into())
-            .is_some_and(|id| semantic.scoping().symbol_flags(id).is_value())
-    });
+    retain_value_aliases(&mut aliases, semantic.scoping());
     append_aliases(&mut script, &aliases);
     if aliases
         .iter()
@@ -594,6 +588,15 @@ fn rewrite_embeddable_source(
         script = Codegen::new().with_scoping(Some(scope)).build(&parsed).code;
     }
     Ok((script, program.source_type))
+}
+
+fn retain_value_aliases(aliases: &mut Vec<(&str, &str)>, scope: &Scoping) {
+    // A getter preserves the live binding even for forward exports and later assignments.
+    aliases.retain(|&(local, _)| {
+        scope
+            .get_root_binding(local.into())
+            .is_some_and(|id| scope.symbol_flags(id).is_value())
+    });
 }
 
 fn append_aliases(script: &mut String, aliases: &[(&str, &str)]) {
