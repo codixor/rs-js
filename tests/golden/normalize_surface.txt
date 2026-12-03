@@ -1,8 +1,8 @@
 contains_import=false
 contains_export=false
 output_len=51
-code=
-"use strict";
+code="use strict";
+
 
 
 function boot() {
