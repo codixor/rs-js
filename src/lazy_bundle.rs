@@ -151,9 +151,9 @@ impl LazyBundleBuilder {
     /// Adds an extra path or directory to watch for hash invalidation.
     ///
     /// Existing tsconfig.json and jsconfig.json files above bundle sources are
-    /// tracked automatically, including relative extends in strict JSON.
-    /// Register package-based, custom or JSONC base configs explicitly. When
-    /// adding a new config, rerun the build script once to discover it.
+    /// tracked automatically, including JSONC extends chains and conventional
+    /// node_modules bases. Register custom resolution inputs explicitly.
+    /// When adding a new config, rerun the build script once to discover it.
     #[must_use]
     pub fn with_watching(mut self, path: impl AsRef<Path>) -> Self {
         self.watching.push(path.as_ref().to_path_buf());
@@ -366,6 +366,41 @@ fn bundle_inputs(metafile: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+fn config_value(path: &Path) -> std::io::Result<serde_json::Value> {
+    let text = fs::read_to_string(path)?;
+    // Bun owns syntax diagnostics. Even an unrecognized file stays in the key.
+    Ok(jsonc_parser::parse_to_serde_value(
+        text.trim_start_matches('\u{feff}'),
+        &jsonc_parser::ParseOptions::default(),
+    )
+    .unwrap_or_default())
+}
+
+fn config_candidate(
+    mut path: PathBuf,
+    seen: &mut std::collections::BTreeSet<PathBuf>,
+) -> std::io::Result<Option<PathBuf>> {
+    if path.is_dir() {
+        let package = path.join("package.json");
+        if package.is_file() {
+            seen.insert(package.canonicalize()?);
+            if let Some(base) = config_value(&package)?["tsconfig"].as_str() {
+                path.push(base);
+            } else {
+                path.push("tsconfig.json");
+            }
+        } else {
+            path.push("tsconfig.json");
+        }
+    }
+    if !path.is_file() {
+        let mut name = path.into_os_string();
+        name.push(".json");
+        path = PathBuf::from(name);
+    }
+    Ok(path.is_file().then_some(path))
+}
+
 fn collect_config(
     path: &Path,
     seen: &mut std::collections::BTreeSet<PathBuf>,
@@ -373,27 +408,31 @@ fn collect_config(
     if !path.try_exists()? {
         return Ok(());
     }
-    let path = path.canonicalize()?;
-    if !seen.insert(path.clone()) {
-        return Ok(());
-    }
-    // Hash the file even when Bun accepts syntax outside strict JSON.
-    let Ok(config) = serde_json::from_slice::<serde_json::Value>(&fs::read(&path)?) else {
-        return Ok(());
-    };
-    let extends = &config["extends"];
-    let bases = extends
-        .as_array()
-        .map_or_else(|| std::slice::from_ref(extends), Vec::as_slice);
-    for base in bases.iter().filter_map(serde_json::Value::as_str) {
-        if base.starts_with('.') || Path::new(base).is_absolute() {
-            let mut base = path.with_file_name(base);
-            if base.is_dir() {
-                base.push("tsconfig.json");
-            } else if !base.try_exists()? {
-                base = PathBuf::from(format!("{}.json", base.display()));
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let path = path.canonicalize()?;
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let config = config_value(&path)?;
+        let extends = &config["extends"];
+        let bases = extends
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(extends), Vec::as_slice);
+        for base in bases.iter().filter_map(serde_json::Value::as_str) {
+            if base.starts_with('.') || Path::new(base).is_absolute() {
+                if let Some(next) = config_candidate(path.with_file_name(base), seen)? {
+                    pending.push(next);
+                }
+            } else {
+                for dir in path.ancestors().skip(1) {
+                    if let Some(next) = config_candidate(dir.join("node_modules").join(base), seen)?
+                    {
+                        pending.push(next);
+                        break;
+                    }
+                }
             }
-            collect_config(&base, seen)?;
         }
     }
     Ok(())

@@ -139,3 +139,26 @@ fn config_only_alias_changes_invalidate_cached_output() {
         assert!(fs::read_to_string(&output).unwrap().contains(expected));
     }
 }
+
+#[test]
+#[ignore = "requires Bun on PATH"]
+fn inherited_jsonc_changes_invalidate_cached_output() {
+    let dir = TempDir::new();
+    let input = dir.0.join("main.ts");
+    let output = dir.0.join("bundle.js");
+    fs::write(&input, "import value from '@choice'; console.log(value)").unwrap();
+    fs::write(dir.0.join("a.ts"), "export default 'alpha'").unwrap();
+    fs::write(dir.0.join("b.ts"), "export default 'bravo'").unwrap();
+    fs::write(
+        dir.0.join("tsconfig.json"),
+        "{ // project\n \"extends\": \"./base.json\", }",
+    )
+    .unwrap();
+    let builder = LazyBundleBuilder::new().with_binding(&input, &output);
+    for (name, expected) in [("a", "alpha"), ("b", "bravo")] {
+        let config = serde_json::json!({"compilerOptions":{"baseUrl":".","paths":{"@choice":[format!("./{name}.ts")]}}});
+        fs::write(dir.0.join("base.json"), config.to_string()).unwrap();
+        builder.run().unwrap();
+        assert!(fs::read_to_string(&output).unwrap().contains(expected));
+    }
+}
